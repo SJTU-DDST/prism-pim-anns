@@ -21,6 +21,9 @@
     #define L2_DIST_METHOD 1
 #endif
 
+// 启用有符号LUT，将原始LUT镜像成两倍大小，避免LUT计算中的abs，减少汇编指令数
+#define USE_SIGNED_LUT 1
+
 // top100最大的可能上限，这个即使设置大了，也慢不了多少，因为也就多算了几个堆没有满时的元素
 #define CEILING_VALUE (1 << 30)
 

@@ -456,7 +456,11 @@ void run_async_pipeline_query2(std::shared_ptr<QueryContext> ctx)
             // std::cout << "Reranker processing batch " << batch->offset << " (" << ++processed << "/" << total_batches << ")" << std::endl;
             {
                 ScopedTimer timer(ctx->host_stats.rerank_time);
-                process_results_and_rerank(ctx->dpu_stats, ctx->topk_results, batch);
+                #if OPTIMIZED_RANK
+                    process_results_and_rank_flat(ctx->dpu_stats, ctx->topk_results, *batch);
+                #else
+                    process_results_and_rerank(ctx->dpu_stats, ctx->topk_results, batch);
+                #endif
                 batch->stop_timer();
                 ctx->host_stats.add_batch_time(batch->get_processing_time());
             }

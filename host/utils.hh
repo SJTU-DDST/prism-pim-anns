@@ -3,6 +3,7 @@
 #include <vector>
 #include <cstdint>
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <string>
 #include <immintrin.h> // 使用AVX/AVX2指令
@@ -122,6 +123,16 @@ T3 l2_distance(const T1* a, const T2* b, size_t dim)
 }
 
 
+// 按原来的 lane 顺序求和，保持距离的浮点舍入顺序。
+inline float horizontal_sum_avx_in_order(__m256 values)
+{
+    float lanes[8];
+    _mm256_storeu_ps(lanes, values);
+    return lanes[0] + lanes[1] + lanes[2] + lanes[3] +
+           lanes[4] + lanes[5] + lanes[6] + lanes[7];
+}
+
+
 inline float l2_distance_squared_avx(const DATA_TYPE* qvec_i8, 
                                      const float* centroid_f32, 
                                      const int dim) 
@@ -158,11 +169,7 @@ inline float l2_distance_squared_avx(const DATA_TYPE* qvec_i8,
         sum_vec = _mm256_fmadd_ps(sub_vec, sub_vec, sum_vec);
     }
 
-    // 将AVX寄存器中的8个部分和加起来
-    float sum_arr[8];
-    _mm256_storeu_ps(sum_arr, sum_vec);
-    float sum = sum_arr[0] + sum_arr[1] + sum_arr[2] + sum_arr[3] +
-                sum_arr[4] + sum_arr[5] + sum_arr[6] + sum_arr[7];
+    float sum = horizontal_sum_avx_in_order(sum_vec);
     
     // --- 标量收尾循环 (处理剩余维度) ---
     for (; i < dim; ++i) {
@@ -172,6 +179,55 @@ inline float l2_distance_squared_avx(const DATA_TYPE* qvec_i8,
     }
     
     return sum;
+}
+
+
+// 同时计算到四个连续质心的距离。query_f32 存放预先转换的 VECTOR_DIM 个维度。
+inline std::array<float, 4> l2_distance_squared_avx4(const DATA_TYPE* query,
+                                                    const float* query_f32,
+                                                    const float* centroids,
+                                                    size_t centroid_stride)
+{
+    const float* c0 = centroids;
+    const float* c1 = c0 + centroid_stride;
+    const float* c2 = c1 + centroid_stride;
+    const float* c3 = c2 + centroid_stride;
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    __m256 sum2 = _mm256_setzero_ps();
+    __m256 sum3 = _mm256_setzero_ps();
+
+    constexpr int simd_dim = VECTOR_DIM - VECTOR_DIM % 8;
+    for (int d = 0; d < simd_dim; d += 8) {
+        const __m256 q = _mm256_loadu_ps(query_f32 + d);
+        const __m256 delta0 = _mm256_sub_ps(q, _mm256_loadu_ps(c0 + d));
+        const __m256 delta1 = _mm256_sub_ps(q, _mm256_loadu_ps(c1 + d));
+        const __m256 delta2 = _mm256_sub_ps(q, _mm256_loadu_ps(c2 + d));
+        const __m256 delta3 = _mm256_sub_ps(q, _mm256_loadu_ps(c3 + d));
+        sum0 = _mm256_fmadd_ps(delta0, delta0, sum0);
+        sum1 = _mm256_fmadd_ps(delta1, delta1, sum1);
+        sum2 = _mm256_fmadd_ps(delta2, delta2, sum2);
+        sum3 = _mm256_fmadd_ps(delta3, delta3, sum3);
+    }
+
+    std::array<float, 4> distances = {
+        horizontal_sum_avx_in_order(sum0), horizontal_sum_avx_in_order(sum1),
+        horizontal_sum_avx_in_order(sum2), horizontal_sum_avx_in_order(sum3)
+    };
+
+    // SPACEV 的最后 4 个维度按单质心内核的顺序累加。
+    if constexpr (simd_dim < VECTOR_DIM) {
+        for (size_t k = 0; k < distances.size(); ++k) {
+            const float* centroid = centroids + k * centroid_stride;
+            float sum = distances[k];
+            for (int d = simd_dim; d < VECTOR_DIM; ++d) {
+                const float delta = static_cast<float>(query[d]) - centroid[d];
+                sum += delta * delta;
+            }
+            distances[k] = sum;
+        }
+    }
+    return distances;
 }
 
 

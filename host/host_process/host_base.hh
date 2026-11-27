@@ -135,6 +135,11 @@ void process_results_and_rerank(DpuStats& dpu_stats_info,
                                 FlatMatrix<int>& topk_results, 
                                 std::shared_ptr<Batch> completed_batch);
 
+// 复用 Batch::results 收集候选，每个向量 ID 保留最小距离。
+void process_results_and_rank_flat(DpuStats& dpu_stats_info,
+                                   FlatMatrix<int>& topk_results,
+                                   Batch& completed_batch);
+
 
 /**
  * @brief 将要广播的查询数据存储到 Batch 的 buffer中。

@@ -116,6 +116,10 @@
 #endif
 
 
+// 定义 host 一侧 rank 的时候是否采用后去重+循环顺序优化的方案
+#define OPTIMIZED_RANK true
+
+
 // 定义查询类型
 // batch mode: 0 Sequential; 1 Pipeline; 2 Callback; 3 Async Pipeline;
 // QUERY_MODE 通过 CMake 传入，host 和 DPU 使用相同的配置。
@@ -184,7 +188,7 @@ typedef struct {
 // 单个DPU、单个查询向量的结果，4+4+36+36=80 bytes
 typedef struct {
     int query_id;    // 该查询的 id
-    int return_num;  // 实际返回的数量，预留，暂时无用
+    int return_num;  // 实际写入的候选数量
     int neighbor_ids[MAX_RETURNED_PER_DPU];  // 最近邻的 ID 
     uint32_t distance[MAX_RETURNED_PER_DPU];  // 最近邻的距离
 } __attribute__((aligned(8))) OneQueryResult;

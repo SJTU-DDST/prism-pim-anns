@@ -273,7 +273,7 @@ void write_query_result(__mram_ptr void *my_result_ptr, const uint32_t query_id,
 {
     OneQueryResult query_result;
     query_result.query_id = query_id;
-    // query_result.return_num = heap->size;
+    query_result.return_num = heap->size;
 
     // printf("query_id:%d, heap->size:%d\n", query_id, heap->size);
     for (int k = 0; k < MAX_RETURNED_PER_DPU; ++k) {

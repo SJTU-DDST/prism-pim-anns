@@ -80,22 +80,33 @@ void find_query_clusters_impl(const FlatMatrix<DATA_TYPE>& query_vectors,
                               std::vector<uint8_t>* split_indices, 
                               const int qc_num)
 {
-    const uint16_t batch_size = query_vectors.size();
+    const size_t batch_size = query_vectors.size();
     const int dim = query_vectors.dim();
+    const size_t centroid_stride = centroids.dim();
 
     // 临时缓冲，用于存每个 query 到所有 cluster 的距离
     std::vector<std::pair<float, int>> dist_buffer(NUM_CLUSTER);
     // 结果保存，记录 query vector 到最近的若干个质心的距离
     std::vector<float> dist_to_centroid(qc_num);
+    std::array<float, VECTOR_DIM> query_f32;
 
-    for (uint16_t i = 0; i < batch_size; ++i) {
-        // qvec 现在是一个视图(span)或指针
-        const auto qvec = query_vectors[i].data();
+    for (size_t i = 0; i < batch_size; ++i) {
+        const DATA_TYPE* qvec = query_vectors[i].data();
 
-        // 使用 SIMD 计算当前 query 到所有质心距离
-        for (uint16_t j = 0; j < NUM_CLUSTER; ++j) {
-            // centroid 同样是视图
-            float dist_sq = l2_distance_squared_avx(qvec, centroids[j].data(), dim);
+        int j = 0;
+        if (dim == VECTOR_DIM) {
+            // 每条查询只转换一次，供四条独立的质心距离累加链复用。
+            std::copy_n(qvec, VECTOR_DIM, query_f32.begin());
+            for (; j + 4 <= NUM_CLUSTER; j += 4) {
+                const auto distances = l2_distance_squared_avx4(
+                    qvec, query_f32.data(), centroids[j].data(), centroid_stride);
+                for (int k = 0; k < 4; ++k) {
+                    dist_buffer[j + k] = {distances[k], j + k};
+                }
+            }
+        }
+        for (; j < NUM_CLUSTER; ++j) {
+            const float dist_sq = l2_distance_squared_avx(qvec, centroids[j].data(), dim);
             dist_buffer[j] = {dist_sq, j};
         }
 
@@ -191,29 +202,96 @@ void process_results_and_rerank(DpuStats& dpu_stats_info,
             OneQueryResult* query_results = reinterpret_cast<OneQueryResult*>(dpu_buffers[i].data() + sizeof(StatsInfo));
             const OneQueryResult& res = query_results[j];
 
-            for (int k = 0; k < MAX_RETURNED_PER_DPU; ++k) {
-                uint32_t dist = res.distance[k];
-                int vid = res.neighbor_ids[k];
-                
-                // if (dist == UINT32_MAX) continue;  // 通常不会返回 UINT32_MAX
-                
-                // 使用 insert 的返回值来判断是否是新元素
-                if (seen_ids.insert(vid).second) {
+            for (int k = 0; k < res.return_num; ++k) {
+                const uint32_t dist = res.distance[k];
+                const int vid = res.neighbor_ids[k];
+                if (dist != UINT32_MAX && seen_ids.insert(vid).second) {
                     candidates.emplace_back(dist, vid);
                 }
             }
         }
 
-        // 2. 使用 nth_element 找到 top-K
-        std::nth_element(candidates.begin(), 
-                         candidates.begin() + TOP_K -1, 
-                         candidates.end());
-        
-        // 3. 写入最终结果
+        const size_t count = std::min<size_t>(TOP_K, candidates.size());
+        if (count < candidates.size()) {
+            std::nth_element(candidates.begin(), candidates.begin() + count, candidates.end());
+        }
+
         int* topk_row = topk_results[query_offset + j].data();
-        for(int t = 0; t < TOP_K; ++t) {
+        for (size_t t = 0; t < count; ++t) {
             topk_row[t] = candidates[t].second;
         }
+        std::fill(topk_row + count, topk_row + TOP_K, -1);
+    }
+}
+
+
+void process_results_and_rank_flat(DpuStats& dpu_stats_info,
+                                   FlatMatrix<int>& topk_results,
+                                   Batch& completed_batch)
+{
+    auto& candidates = completed_batch.results;
+    const size_t batch_size = completed_batch.size;
+    std::vector<size_t> candidate_counts(batch_size, 0);
+
+    dpu_stats_info.start_new_batch();
+    // 外层按 DPU 遍历，顺序读取它写出的整批查询结果。
+    for (int i = 0; i < NR_DPUS; ++i) {
+        const uint8_t* buffer = completed_batch.pull_buffers[i].data();
+        dpu_stats_info.add(reinterpret_cast<const StatsInfo*>(buffer), i);
+        const auto* query_results = reinterpret_cast<const OneQueryResult*>(buffer + sizeof(StatsInfo));
+        for (size_t j = 0; j < batch_size; ++j) {
+            const auto& result = query_results[j];
+            auto* row = candidates[j].data();
+            auto* next = row + candidate_counts[j];
+            for (int k = 0; k < result.return_num; ++k) {
+                const uint32_t distance = result.distance[k];
+                if (distance != UINT32_MAX) {
+                    *next++ = {distance, result.neighbor_ids[k]};
+                }
+            }
+            candidate_counts[j] = next - row;
+        }
+    }
+    dpu_stats_info.finalize_batch();
+
+    const auto sort_and_deduplicate = [](auto* first, auto* last) {
+        // 先按 ID、再按距离排序，去重时保留每个 ID 的最短距离。
+        std::sort(first, last, [](const auto& a, const auto& b) {
+            if (a.second != b.second) {
+                return a.second < b.second;
+            }
+            return a.first < b.first;
+        });
+        return std::unique(first, last, [](const auto& a, const auto& b) {
+            return a.second == b.second;
+        });
+    };
+
+    for (size_t j = 0; j < batch_size; ++j) {
+        auto* first = candidates[j].data();
+        auto* last = first + candidate_counts[j];
+        auto* prefix_end = first + std::min<size_t>(candidate_counts[j], TOP_K * MAX_REPLICA);
+        if (prefix_end < last) {
+            std::nth_element(first, prefix_end, last);
+        }
+
+        auto* unique_end = sort_and_deduplicate(first, prefix_end);
+        if (unique_end - first < TOP_K && prefix_end < last) {
+            // 如果重复数超出预期，将剩余候选合并回来后重新去重。
+            last = std::move(prefix_end, last, unique_end);
+            unique_end = sort_and_deduplicate(first, last);
+        }
+
+        auto* topk_end = first + std::min<std::ptrdiff_t>(TOP_K, unique_end - first);
+        if (topk_end < unique_end) {
+            std::nth_element(first, topk_end, unique_end);
+        }
+        std::sort(first, topk_end);
+
+        auto topk_row = topk_results[completed_batch.offset + j];
+        auto remaining = std::transform(first, topk_end, topk_row.begin(),
+                                        [](const auto& candidate) { return candidate.second; });
+        std::fill(remaining, topk_row.begin() + TOP_K, -1);
     }
 }
 
