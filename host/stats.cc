@@ -34,6 +34,8 @@ void generate_dpu_activity_log(const std::string& dpu_log_filename,
     // 1. 根据Host总时长减去最开始DPU未运行的区段，创建时间区间计数数组
     size_t num_intervals = static_cast<size_t>((total_host_duration_us - host_prep_time_us) / SAMPLE_INTERVAL_US);
     std::vector<uint32_t> active_counts(num_intervals, 0);
+    // 每个采样区间记录上一次计数的 DPU，同一 DPU 的多个批次只计一次
+    std::vector<int> last_counted_dpu(num_intervals, -1);
 
     // 2. 遍历所有DPU的时间记录，填充计数数组
     for (int dpu_id = 0; dpu_id < NR_DPUS; ++dpu_id) {
@@ -57,8 +59,12 @@ void generate_dpu_activity_log(const std::string& dpu_log_filename,
             size_t start_interval = start_cycle / cycles_per_interval;
             size_t end_interval = (end_cycle - 1) / cycles_per_interval + 1;
 
-            // 在有效区间内增加计数
+            // 同一 DPU 在该区间内运行过就算活跃，不重复统计
             for (size_t j = start_interval; j < end_interval && j < num_intervals; ++j) {
+                if (last_counted_dpu[j] == dpu_id) {
+                    continue;
+                }
+                last_counted_dpu[j] = dpu_id;
                 active_counts[j]++;
             }
         }
@@ -85,16 +91,9 @@ void generate_dpu_activity_log(const std::string& dpu_log_filename,
     std::cout << "DPU active rate: " << active_rate << std::endl;
     std::cout << "Abnormal dpu num: " << abnormal_dpu_num << std::endl;
 
-    // 注意：对于小数据集 (1M及以下) 务必要将 SAMPLE_INTERVAL_US 调小 
-    // 否则可能因为一个区间内 DPU 做了多个批次，导致最终计算出的 DPU active rate > 1 
-    // 同时注意，如果 SAMPLE_INTERVAL_US 过小，也可能导致 DPU 一侧计时的 MAX_DPU_TIME_STAMP 溢出
-    if (active_rate >= 1.0) {
-        std::cerr << "\n[WARNING] DPU active rate > 1.0! This indicates a measurement or statistics error." << std::endl;
-        std::cerr << "Possible causes to check:" << std::endl;
-        std::cerr << "1. Buffer Overflow (Most Likely): Check if 'dpu_time_stats[MAX_DPU_TIME_STAMP]' overflowed on the DPU side." << std::endl;
-        std::cerr << "   (Total batches: " << total_batches << " vs Buffer capacity)" << std::endl;
-        std::cerr << "2. Sampling Granularity: For small datasets (<= 1M), ensure 'SAMPLE_INTERVAL_US' is small enough (currently " 
-                  << SAMPLE_INTERVAL_US << "us)." << std::endl;
+    // 注意：如果 SAMPLE_INTERVAL_US 过小，可能导致 DPU 一侧计时的 MAX_DPU_TIME_STAMP 溢出
+    if (active_rate > 1.0) {
+        std::cerr << "\n[WARNING] DPU active rate > 1.0! Check per-DPU interval counting and timestamp data." << std::endl;
     }
 }
 
